@@ -145,6 +145,6 @@ The changelog can be found at [CHANGELOG.md](CHANGELOG.md).
 
 Written by PartMan7. Many thanks to Ecuacion for the base connection logic.
 
-## Planned Task
+## Planned Tasks
 
 Planned features, ongoing projects, and reported bugs may be found / reported at the [issues tracker](https://github.com/PartMan7/PS-Client/issues).
