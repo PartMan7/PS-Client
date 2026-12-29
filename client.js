@@ -450,14 +450,21 @@ class Client extends EventEmitter {
 				let value = args.slice(4).join('|');
 				const isHidden = value.startsWith('/botmsg ');
 				if (isHidden) value = value.replace(/^\/botmsg /, '');
-				const chatWith = by.substr(1) === this.status?.username ? to : by,
-					comp = `|/pm ${Tools.toID(to)},${value}`;
+				const selfId = this.status?.userid || Tools.toID(this.status?.username || '');
+				const fromSelf = Boolean(selfId) && Tools.toID(by) === selfId;
+				const chatWith = fromSelf ? to : by,
+					toId = Tools.toID(to),
+					targetId = Tools.toID(chatWith),
+					comp = `|/pm ${toId},${value}`;
+				if (targetId && !this.users.get(targetId)) {
+					this.addUser(chatWith);
+				}
 				const mssg = new Message({
 					by: by,
 					text: value,
 					type: 'pm',
 					isHidden,
-					target: Tools.toID(chatWith),
+					target: targetId,
 					raw: message,
 					isIntro: isIntro,
 					parent: this,
@@ -473,16 +480,38 @@ class Client extends EventEmitter {
 						}
 					});
 					mssg.target._waits = mssg.target._waits.filter(wait => !resolved.includes(wait.id));
-					if (!isIntro && by.substr(1) === this.status?.username && this._queued.map(msg => msg.content).includes(comp)) {
-						while (this._queued.length) {
-							const msg = this._queued.shift();
-							if (msg.content === comp) {
-								msg.sent?.(mssg);
-								break;
+					if (!isIntro && fromSelf) {
+						let matchIndex = this._queued.findIndex(msg => msg.content === comp);
+						let matchedTargetId = null;
+						const exactMatch = matchIndex !== -1;
+						if (!exactMatch) {
+							let fallbackIndex = -1;
+							let fallbackTargetId = null;
+							for (let i = 0; i < this._queued.length; i++) {
+								const pmMatch = this._queued[i].content.match(/^\|\/pm ([^,]+),([\s\S]*)$/);
+								if (!pmMatch || pmMatch[2] !== value) continue;
+								const queuedTo = pmMatch[1];
+								if (mssg.target.alts?.has(queuedTo) || this.users.get(queuedTo) === mssg.target) {
+									matchIndex = i;
+									matchedTargetId = queuedTo;
+									break;
+								}
+								if (fallbackIndex === -1) {
+									fallbackIndex = i;
+									fallbackTargetId = queuedTo;
+								}
 							}
-							if (this.opts.noFailMessages) msg.fail?.(msg.content);
-							// eslint-disable-next-line max-len
-							if (/^\/error (?:User .*? is offline\.|User .*? not found\. Did you misspell their name\?)$/.test(value)) break;
+							if (matchIndex === -1 && fallbackIndex !== -1) {
+								matchIndex = fallbackIndex;
+								matchedTargetId = fallbackTargetId;
+							}
+						}
+						if (matchIndex !== -1) {
+							const [msg] = this._queued.splice(matchIndex, 1);
+							if (!exactMatch && matchedTargetId && matchedTargetId !== mssg.target.userid) {
+								mssg.target.alts.add(matchedTargetId);
+							}
+							msg.sent?.(mssg);
 						}
 					}
 				} else {
@@ -541,11 +570,27 @@ class Client extends EventEmitter {
 						cacheRoom.users = cacheRoom.users.map(user => (Tools.toID(user) === oldId ? newName : user));
 					}
 				} else this.send(`|/cmd roominfo ${room}`);
-				if (!this.users[oldId]) break;
-				this.users[oldId].alts.add(newId);
-				this.users[newId] = this.users[oldId];
-				delete this.users[oldId];
-				if (!this.opts.sparse) this.getUserDetails(newId);
+				const existingUser = this.users.get(oldId);
+				if (!existingUser) break;
+				const cleanName = newName.replace(/^\W/, '');
+				if (oldId === newId) {
+					existingUser.name = cleanName;
+				} else {
+					existingUser.alts.add(oldId);
+					existingUser.userid = newId;
+					existingUser.id = newId;
+					existingUser.name = cleanName;
+					const targetUser = this.users.get(newId);
+					if (targetUser && targetUser !== existingUser) {
+						targetUser.alts.forEach(alt => existingUser.alts.add(alt));
+						targetUser._waits.forEach(wait => {
+							if (!existingUser._waits.some(w => w.id === wait.id)) existingUser._waits.push(wait);
+						});
+					}
+					this.users.set(newId, existingUser);
+					this.users.delete(oldId);
+					if (!this.opts.sparse) this.getUserDetails(newId);
+				}
 				break;
 			}
 			case 'error': {
