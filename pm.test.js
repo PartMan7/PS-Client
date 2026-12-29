@@ -1,4 +1,4 @@
-const { Client } = require('./client.js');
+const { Client, Tools } = require('./client.js');
 
 function createTestClient(opts = {}) {
 	const client = new Client({
@@ -15,7 +15,42 @@ function createTestClient(opts = {}) {
 	return client;
 }
 
+function queuePM(client, target, text, sent = jest.fn(), fail = jest.fn()) {
+	client._queued.push({
+		content: `|/pm ${target},${text}`,
+		pmTarget: Tools.toID(target),
+		pmText: text,
+		sent,
+		fail,
+	});
+}
+
 describe('PM redirect and rename resolution', () => {
+	it('populates pmTarget and pmText in _activateQueue and leaves room messages untouched', () => {
+		jest.useFakeTimers();
+		try {
+			const client = createTestClient({ throttle: 10 });
+			client.send = jest.fn();
+			client._queue.push(
+				{ content: '|/pm Some User,Hello world', sent: jest.fn(), fail: jest.fn() },
+				{ content: 'lobby|Chat message', sent: jest.fn(), fail: jest.fn() },
+				{ content: '|/pm Some User,/invite lobby', sent: jest.fn(), fail: jest.fn() }
+			);
+
+			client._activateQueue();
+			jest.advanceTimersByTime(10);
+
+			expect(client._queued).toHaveLength(2);
+			expect(client._queued[0].pmTarget).toBe('someuser');
+			expect(client._queued[0].pmText).toBe('Hello world');
+			expect(client._queued[1].pmTarget).toBeUndefined();
+			expect(client._queued[1].pmText).toBeUndefined();
+			clearInterval(client.queueTimer);
+		} finally {
+			jest.useRealTimers();
+		}
+	});
+
 	it('updates the users Map and records oldId in alts on rename', () => {
 		const client = createTestClient();
 		const user = client.addUser(' Old Name');
@@ -72,7 +107,7 @@ describe('PM redirect and rename resolution', () => {
 		const client = createTestClient();
 		client.addUser(' Old User');
 		const sent = jest.fn();
-		client._queued.push({ content: '|/pm olduser,Hello there', sent, fail: jest.fn() });
+		queuePM(client, 'olduser', 'Hello there', sent);
 
 		client.receiveMsg('|n|+New User|olduser');
 		client.receiveMsg('|pm| PS-Client|+New User|Hello there');
@@ -85,7 +120,7 @@ describe('PM redirect and rename resolution', () => {
 	it('creates missing target and records alt when resolving an unobserved rename', () => {
 		const client = createTestClient();
 		const sent = jest.fn();
-		client._queued.push({ content: '|/pm olduser,Secret message', sent, fail: jest.fn() });
+		queuePM(client, 'olduser', 'Secret message', sent);
 
 		client.receiveMsg('|pm| PS-Client|+Renamed User|Secret message');
 
@@ -97,7 +132,7 @@ describe('PM redirect and rename resolution', () => {
 		expect(client._queued).toHaveLength(0);
 	});
 
-	it('prefers exact match and known-alt match over an earlier fallback candidate', () => {
+	it('prefers exact match over known-alt and fallback candidates', () => {
 		const client = createTestClient();
 		const charlie = client.addUser(' Charlie');
 		charlie.alts.add('charlieold');
@@ -105,49 +140,87 @@ describe('PM redirect and rename resolution', () => {
 		const fallbackSent = jest.fn();
 		const exactSent = jest.fn();
 		const altSent = jest.fn();
-		client._queued.push(
-			{ content: '|/pm stranger,Same text', sent: fallbackSent, fail: jest.fn() },
-			{ content: '|/pm charlieold,Same text', sent: altSent, fail: jest.fn() },
-			{ content: '|/pm charlie,Same text', sent: exactSent, fail: jest.fn() }
-		);
+		queuePM(client, 'stranger', 'Same text', fallbackSent);
+		queuePM(client, 'charlieold', 'Same text', altSent);
+		queuePM(client, 'charlie', 'Same text', exactSent);
 
 		client.receiveMsg('|pm| PS-Client|+Charlie|Same text');
 		expect(exactSent).toHaveBeenCalledTimes(1);
 		expect(altSent).not.toHaveBeenCalled();
 		expect(fallbackSent).not.toHaveBeenCalled();
+		expect(client._queued).toHaveLength(0);
+	});
+
+	it('prefers known-alt match over an earlier fallback candidate', () => {
+		const client = createTestClient();
+		const charlie = client.addUser(' Charlie');
+		charlie.alts.add('charlieold');
+
+		const fallbackSent = jest.fn();
+		const altSent = jest.fn();
+		const newerSent = jest.fn();
+		queuePM(client, 'stranger', 'Same text', fallbackSent);
+		queuePM(client, 'charlieold', 'Same text', altSent);
+		queuePM(client, 'delta', 'Later text', newerSent);
 
 		client.receiveMsg('|pm| PS-Client|+Charlie|Same text');
 		expect(altSent).toHaveBeenCalledTimes(1);
 		expect(fallbackSent).not.toHaveBeenCalled();
+		expect(newerSent).not.toHaveBeenCalled();
 		expect(client._queued).toHaveLength(1);
-		expect(client._queued[0].content).toBe('|/pm stranger,Same text');
+		expect(client._queued[0].content).toBe('|/pm delta,Later text');
 	});
 
-	it('does not fail unrelated queued PMs when resolving a later match', () => {
+	it('drains and fails earlier queued PMs when noFailMessages is enabled, keeping newer entries queued', () => {
 		const client = createTestClient({ noFailMessages: true });
-		const aliceFail = jest.fn();
+		const droppedFail = jest.fn();
 		const bobSent = jest.fn();
-		client._queued.push(
-			{ content: '|/pm alice,Waiting', sent: jest.fn(), fail: aliceFail },
-			{ content: '|/pm bob,Done', sent: bobSent, fail: jest.fn() }
-		);
+		const newerFail = jest.fn();
+		queuePM(client, 'alice', 'Dropped', jest.fn(), droppedFail);
+		queuePM(client, 'bob', 'Done', bobSent);
+		queuePM(client, 'carol', 'Still waiting', jest.fn(), newerFail);
 
 		client.receiveMsg('|pm| PS-Client| Bob|Done');
 
+		expect(droppedFail).toHaveBeenCalledTimes(1);
+		expect(droppedFail).toHaveBeenCalledWith('|/pm alice,Dropped');
 		expect(bobSent).toHaveBeenCalledTimes(1);
-		expect(aliceFail).not.toHaveBeenCalled();
+		expect(newerFail).not.toHaveBeenCalled();
 		expect(client._queued).toHaveLength(1);
-		expect(client._queued[0].content).toBe('|/pm alice,Waiting');
+		expect(client._queued[0].content).toBe('|/pm carol,Still waiting');
+	});
+
+	it('drains and fails matching offline and not-found PM errors without throwing on empty _waits', () => {
+		const client = createTestClient({ noFailMessages: true });
+		const earlierFail = jest.fn();
+		const offlineFail = jest.fn();
+		const ghostFail = jest.fn();
+		const newerFail = jest.fn();
+		queuePM(client, 'earlier', 'Missed', jest.fn(), earlierFail);
+		queuePM(client, 'offlineuser', 'Hello offline', jest.fn(), offlineFail);
+		queuePM(client, 'ghost', 'Hello ghost', jest.fn(), ghostFail);
+		queuePM(client, 'carol', 'Still waiting', jest.fn(), newerFail);
+
+		expect(() => client.receiveMsg('|pm| PS-Client| offlineuser|/error User offlineuser is offline.')).not.toThrow();
+		expect(earlierFail).toHaveBeenCalledWith('|/pm earlier,Missed');
+		expect(offlineFail).toHaveBeenCalledWith('|/pm offlineuser,Hello offline');
+		expect(ghostFail).not.toHaveBeenCalled();
+		expect(newerFail).not.toHaveBeenCalled();
+		expect(client._queued).toHaveLength(2);
+
+		expect(() => client.receiveMsg('|pm| PS-Client| ghost|/error User ghost not found. Did you misspell their name?')).not.toThrow();
+		expect(ghostFail).toHaveBeenCalledWith('|/pm ghost,Hello ghost');
+		expect(newerFail).not.toHaveBeenCalled();
+		expect(client._queued).toHaveLength(1);
+		expect(client._queued[0].content).toBe('|/pm carol,Still waiting');
 	});
 
 	it('resolves identical fallback text in FIFO order', () => {
 		const client = createTestClient();
 		const firstSent = jest.fn();
 		const secondSent = jest.fn();
-		client._queued.push(
-			{ content: '|/pm alice,ping', sent: firstSent, fail: jest.fn() },
-			{ content: '|/pm bob,ping', sent: secondSent, fail: jest.fn() }
-		);
+		queuePM(client, 'alice', 'ping', firstSent);
+		queuePM(client, 'bob', 'ping', secondSent);
 
 		client.receiveMsg('|pm| PS-Client| AliceTwo|ping');
 		expect(firstSent).toHaveBeenCalledTimes(1);
@@ -163,7 +236,7 @@ describe('PM redirect and rename resolution', () => {
 	it('parses target at the first comma when message text contains commas and pipes', () => {
 		const client = createTestClient();
 		const sent = jest.fn();
-		client._queued.push({ content: '|/pm olduser,a,b|c', sent, fail: jest.fn() });
+		queuePM(client, 'olduser', 'a,b|c', sent);
 
 		client.receiveMsg('|pm| PS-Client| NewUser|a,b|c');
 
@@ -175,7 +248,7 @@ describe('PM redirect and rename resolution', () => {
 	it('recognizes self when sender casing or away status differs', () => {
 		const client = createTestClient();
 		const sent = jest.fn();
-		client._queued.push({ content: '|/pm alice,Hey', sent, fail: jest.fn() });
+		queuePM(client, 'alice', 'Hey', sent);
 
 		client.receiveMsg('|pm| ps-client@!|+AliceTwo|Hey');
 

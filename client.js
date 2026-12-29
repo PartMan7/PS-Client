@@ -11,6 +11,10 @@ const Room = require('./classes/room.js');
 const Message = require('./classes/message.js');
 const Tools = require('./tools.js');
 
+const PM_QUEUE_REGEX = /^\|\/pm ([^,]+),([^/][\s\S]*)$/;
+const ROOM_QUEUE_REGEX = /^[a-z0-9-]+\|[^/]/;
+const PM_OFFLINE_ERROR_REGEX = /^\/error (?:User .*? is offline\.|User .*? not found\. Did you misspell their name\?)$/;
+
 class Client extends EventEmitter {
 	constructor(opts = {}) {
 		super();
@@ -203,7 +207,16 @@ class Client extends EventEmitter {
 		this.queueTimer = setInterval(() => {
 			const messages = this._queue.splice(0, 3);
 			if (!messages.length) return;
-			this._queued.push(...messages.filter(msg => /^(?:[a-z0-9-]+\|[^/]|\|\/pm [^,]+,[^/])/.test(msg.content)));
+			for (const msg of messages) {
+				const pmMatch = msg.content.match(PM_QUEUE_REGEX);
+				if (pmMatch) {
+					msg.pmTarget = Tools.toID(pmMatch[1]);
+					msg.pmText = pmMatch[2];
+					this._queued.push(msg);
+				} else if (ROOM_QUEUE_REGEX.test(msg.content)) {
+					this._queued.push(msg);
+				}
+			}
 			this.send(Object.values(messages).map(message => message.content));
 		}, throttle);
 	}
@@ -469,7 +482,7 @@ class Client extends EventEmitter {
 					isIntro: isIntro,
 					parent: this,
 				});
-				if (mssg.command && mssg.command === 'error') mssg.target._waits.shift().fail?.(mssg.content.substr(7));
+				if (mssg.command && mssg.command === 'error') mssg.target?._waits?.shift()?.fail?.(mssg.content.substr(7));
 				if (mssg.target) {
 					mssg.target._waits.forEach(wait => {
 						if (wait.condition(mssg)) {
@@ -480,38 +493,61 @@ class Client extends EventEmitter {
 						}
 					});
 					mssg.target._waits = mssg.target._waits.filter(wait => !resolved.includes(wait.id));
-					if (!isIntro && fromSelf) {
-						let matchIndex = this._queued.findIndex(msg => msg.content === comp);
-						let matchedTargetId = null;
-						const exactMatch = matchIndex !== -1;
-						if (!exactMatch) {
+					if (!isIntro && fromSelf && this._queued.length) {
+						if (PM_OFFLINE_ERROR_REGEX.test(value)) {
+							const failedIndex = this._queued.findIndex(
+								msg =>
+									msg.pmTarget &&
+									(msg.pmTarget === toId || mssg.target.alts?.has(msg.pmTarget) || this.users.get(msg.pmTarget) === mssg.target)
+							);
+							if (failedIndex !== -1) {
+								const failedMsg = this._queued[failedIndex];
+								while (this._queued.length) {
+									const msg = this._queued.shift();
+									if (this.opts.noFailMessages) msg.fail?.(msg.content);
+									if (msg === failedMsg) break;
+								}
+							}
+						} else {
+							let matchIndex = -1;
+							let altIndex = -1;
 							let fallbackIndex = -1;
-							let fallbackTargetId = null;
+							let exactMatch = false;
 							for (let i = 0; i < this._queued.length; i++) {
-								const pmMatch = this._queued[i].content.match(/^\|\/pm ([^,]+),([\s\S]*)$/);
-								if (!pmMatch || pmMatch[2] !== value) continue;
-								const queuedTo = pmMatch[1];
-								if (mssg.target.alts?.has(queuedTo) || this.users.get(queuedTo) === mssg.target) {
+								const queued = this._queued[i];
+								if (queued.pmText !== value) continue;
+								if (queued.pmTarget === toId) {
 									matchIndex = i;
-									matchedTargetId = queuedTo;
+									exactMatch = true;
 									break;
 								}
-								if (fallbackIndex === -1) {
+								if (
+									altIndex === -1 &&
+									queued.pmTarget &&
+									(mssg.target.alts?.has(queued.pmTarget) || this.users.get(queued.pmTarget) === mssg.target)
+								) {
+									altIndex = i;
+								} else if (fallbackIndex === -1 && queued.pmTarget) {
 									fallbackIndex = i;
-									fallbackTargetId = queuedTo;
 								}
 							}
-							if (matchIndex === -1 && fallbackIndex !== -1) {
-								matchIndex = fallbackIndex;
-								matchedTargetId = fallbackTargetId;
+							if (matchIndex === -1) {
+								matchIndex = altIndex !== -1 ? altIndex : fallbackIndex;
 							}
-						}
-						if (matchIndex !== -1) {
-							const [msg] = this._queued.splice(matchIndex, 1);
-							if (!exactMatch && matchedTargetId && matchedTargetId !== mssg.target.userid) {
-								mssg.target.alts.add(matchedTargetId);
+							if (matchIndex !== -1) {
+								const targetMsg = this._queued[matchIndex];
+								while (this._queued.length) {
+									const msg = this._queued.shift();
+									if (msg === targetMsg) {
+										if (!exactMatch && msg.pmTarget && msg.pmTarget !== mssg.target.userid) {
+											mssg.target.alts.add(msg.pmTarget);
+										}
+										msg.sent?.(mssg);
+										break;
+									}
+									if (this.opts.noFailMessages) msg.fail?.(msg.content);
+								}
 							}
-							msg.sent?.(mssg);
 						}
 					}
 				} else {
